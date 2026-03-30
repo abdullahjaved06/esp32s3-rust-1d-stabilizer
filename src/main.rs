@@ -3,8 +3,8 @@ mod encoder;
 mod motor;
 mod controller;
 
-use esp_idf_hal::task::thread::ThreadSpawnConfiguration;
-use std::ffi::CStr;
+use esp_idf_hal::gpio::AnyIOPin; // Added for type safety
+use esp_idf_hal::peripherals::Peripherals;
 use std::sync::mpsc;
 use std::thread;
 
@@ -12,7 +12,15 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     
-    log::info!("Starting Stabilizer Applicatio...");
+    log::info!("Starting Stabilizer (Gyro Test Mode)...");
+
+    // 1. Get the hardware access
+    let peripherals = Peripherals::take().expect("Failed to take peripherals");
+
+    // 2. Define Gyro Hardware (Explicitly tell Rust these are AnyIOPin)
+    let sda: AnyIOPin = peripherals.pins.gpio5.into(); 
+    let scl: AnyIOPin = peripherals.pins.gpio6.into();
+    let i2c = peripherals.i2c0;
 
     // --- CHANNEL SETUP ---
     let (tx_gyro, rx_ctrl_gyro) = mpsc::channel::<f32>();
@@ -21,27 +29,16 @@ fn main() -> anyhow::Result<()> {
 
     // --- SPAWN TASKS ---
 
-    // 1. Gyro Task (Core 0 - High Priority)
-    ThreadSpawnConfiguration {
-        name: Some(CStr::from_bytes_with_nul(b"Gyro_Task\0")?),
-        pin_to_core: Some(esp_idf_hal::cpu::Core::Core0),
-        ..Default::default()
-    }.set()?;
-    thread::spawn(move || gyro::gyro_task(tx_gyro));
+    // 1. Gyro Task: This is the only one with hardware for now
+    thread::spawn(move || gyro::gyro_task(tx_gyro, sda, scl, i2c));
 
-    // 2. Controller Task (Core 1)
-    ThreadSpawnConfiguration {
-        name: Some(CStr::from_bytes_with_nul(b"Ctrl_Task\0")?),
-        pin_to_core: Some(esp_idf_hal::cpu::Core::Core1),
-        ..Default::default()
-    }.set()?;
+    // 2. Controller Task: Just passes data through
     thread::spawn(move || controller::controller_task(rx_ctrl_gyro, rx_ctrl_enc, tx_ctrl_motor));
 
-    // 3. Motor Task (Core 1)
+    // 3. Motor Task: Using your "1 argument" version
     thread::spawn(move || motor::motor_task(rx_motor));
 
-    // 4. Encoder Task (Main Thread / Core 0)
-    // We can run the encoder on the main thread to save resources
+    // 4. Encoder Task: Using your "1 argument" version on the main thread
     encoder::encoder_task(tx_enc);
 
     Ok(())
