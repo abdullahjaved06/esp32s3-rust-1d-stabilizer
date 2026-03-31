@@ -27,6 +27,9 @@ fn main() -> anyhow::Result<()> {
     let (tx_enc, rx_ctrl_enc) = mpsc::channel::<f32>();
     let (tx_ctrl_motor, rx_motor) = mpsc::channel::<f32>();
 
+    let servo_pin = peripherals.pins.gpio19.into();
+    let timer = peripherals.ledc.timer0;
+    let channel = peripherals.ledc.channel0;
     // --- SPAWN TASKS ---
 
     // 1. Gyro Task: This is the only one with hardware for now
@@ -35,8 +38,10 @@ fn main() -> anyhow::Result<()> {
     // 2. Controller Task: Just passes data through
     thread::spawn(move || controller::controller_task(rx_ctrl_gyro, rx_ctrl_enc, tx_ctrl_motor));
 
-    // 3. Motor Task: Using your "1 argument" version
-    thread::spawn(move || motor::motor_task(rx_motor));
+    // 3. Motor Task: 
+    thread::spawn(move || {
+        motor::motor_task(rx_motor, servo_pin, timer, channel);
+    });
 
     // 4. Encoder Task: Using your "1 argument" version on the main thread
     encoder::encoder_task(tx_enc);
