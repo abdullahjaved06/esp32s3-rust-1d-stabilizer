@@ -24,7 +24,8 @@ pub fn gyro_task(
 
     if let Err(e) = mpu.init(&mut delay) {
         log::error!("Failed to init MPU6050: {:?}", e);
-        return;
+        // Instead of returning, sleep so the thread doesn't die instantly
+        loop { std::thread::sleep(Duration::from_secs(1)); }
     }
 
     log::info!("MPU6050 Initialized Successfully!");

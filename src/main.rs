@@ -30,6 +30,9 @@ fn main() -> anyhow::Result<()> {
     let servo_pin = peripherals.pins.gpio19.into();
     let timer = peripherals.ledc.timer0;
     let channel = peripherals.ledc.channel0;
+
+    let enc_a: AnyIOPin = peripherals.pins.gpio1.into();
+    let enc_b: AnyIOPin = peripherals.pins.gpio2.into();
     // --- SPAWN TASKS ---
 
     // 1. Gyro Task: This is the only one with hardware for now
@@ -44,7 +47,12 @@ fn main() -> anyhow::Result<()> {
     });
 
     // 4. Encoder Task: Using your "1 argument" version on the main thread
-    encoder::encoder_task(tx_enc);
-
-    Ok(())
+    thread::spawn(move || {
+        encoder::encoder_task(tx_enc, enc_a, enc_b);
+    });
+    // Keep the main thread alive or let it sleep
+    log::info!("All tasks spawned. System running...");
+    loop {
+        thread::sleep(std::time::Duration::from_secs(100));
+    }
 }
