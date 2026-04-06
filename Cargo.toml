@@ -19,10 +19,10 @@ opt-level = "z"
 
 [dependencies]
 log = "0.4"
-esp-idf-svc = { version = "0.52.1", features = ["critical-section", "embassy-time-driver", "embassy-sync"] }
+esp-idf-svc = { version = "0.52.1", features = ["critical-section", "embassy-time-driver", "embassy-sync", "alloc"] }
 # Remove `generic-queue-8` if you plan to use `embassy-time` WITH `embassy-executor`
 embassy-time = { version = "0.5", features = ["generic-queue-8"] }
-esp-idf-hal = "0.46.2"
+esp-idf-hal = { version = "0.46.2", features = ["alloc"] }
 anyhow = "1.0"
 mpu6050 = "0.1.6"
 

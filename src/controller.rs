@@ -1,36 +1,33 @@
 use std::sync::mpsc;
-use std::time::Duration;
 
 pub fn controller_task(
     rx_gyro: mpsc::Receiver<f32>, 
     rx_encoder: mpsc::Receiver<f32>, 
+    rx_freeze: mpsc::Receiver<bool>, // New channel from encoder_task
     tx_motor: mpsc::Sender<f32>
 ) {
-    log::info!("Controller Task (Relay) started");
-    
-    let mut current_threshold = 0.0;
+    let mut offset = 0.0;
+    let mut frozen = false;
 
     loop {
-        // 1. Check for threshold updates from encoder
-        while let Ok(new_thresh) = rx_encoder.try_recv() {
-            current_threshold = new_thresh;
+        // 1. Update Offset
+        while let Ok(new_offset) = rx_encoder.try_recv() {
+            offset = new_offset;
+        }
+        
+        // 2. Update Freeze State
+        while let Ok(state) = rx_freeze.try_recv() {
+            frozen = state;
+            if frozen { log::warn!("MOTOR FROZEN"); }
+            else { log::info!("MOTOR ACTIVE"); }
         }
 
-        // 2. Use recv_timeout instead of recv
-        // This prevents the thread from "hanging" forever if the gyro is dead
-        match rx_gyro.recv_timeout(Duration::from_millis(100)) {
-            Ok(angle) => {
-                let motor_command = angle + current_threshold; 
-                let _ = tx_motor.send(motor_command);
+        // 3. Process Gyro
+        if let Ok(angle) = rx_gyro.recv() {
+            if !frozen {
+                let command = 90.0 + (angle * 5.0) + offset;
+                let _ = tx_motor.send(command);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // No gyro data received, just keep the loop alive
-                // This allows the task to "yield" so the Watchdog is happy
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-
-        // 3. Mandatory sleep to satisfy the Watchdog
-        std::thread::sleep(Duration::from_millis(10));
     }
 }

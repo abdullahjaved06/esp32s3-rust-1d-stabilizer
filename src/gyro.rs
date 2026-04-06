@@ -3,7 +3,7 @@ use std::thread;
 use std::time::Duration;
 
 use esp_idf_hal::i2c::*;
-use esp_idf_hal::units::FromValueType; // This helps with .kHz()
+use esp_idf_hal::units::FromValueType; 
 use mpu6050::*;
 
 pub fn gyro_task(
