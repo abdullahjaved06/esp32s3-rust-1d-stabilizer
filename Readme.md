@@ -1,182 +1,96 @@
-# TP 3 - First RTOS application
+# One-Dimensional Stabilizer on ESP32-S3
 
-In this lab, we will create a simple RTOS application that will run on the ESP32s3 SoC. with using the Rust standard library to create tasks and make channel communication between them
+This project implements a one-dimensional stabilizer using Rust on ESP-IDF for the ESP32-S3. The system reads the tilt angle from an MPU6050, compares it against a configurable threshold, and commands a servo motor to compensate in the opposite direction.
 
-## Multicore SoC and SMP
+The implementation follows the project requirements from `project.pdf`:
 
-The ESP32s3 embeds 2 LX7 Tensica cores, respectively Core0 (PRO_CPU) and Core1 (APP_CPU).
-In this session, we will leverage the Symmetric Multi-Processing (SMP) paradigm.
-In SMP scenarios, each physical core is connected to a shared memory, and a single RTOS instance is running on the SoC. This allows the RTOS to schedule tasks on the different cores which are equally treated, i.e., no core has a special role.
+- gyroscope integration with angle estimation relative to a startup reference,
+- servo control with proportional correction,
+- runtime threshold adjustment using a rotary encoder,
+- conditional actuation only when the threshold is exceeded,
+- short press to freeze/unfreeze motor updates,
+- long press to return the servo to the neutral position.
 
-## Task Creation
+## System Architecture
 
-ESP-IDF is based on FreeRTOS, so it is possible to create tasks using the `xTaskCreatePinnedToCore` function and utilize the FreeRTOS API to manage tasks. However, ESP-IDF also provides support for the Rust standard library, allowing tasks to be created using Rust `thread::spawn` function. In this lab, **we chose to create tasks and maximize the use of the Rust standard library, as it is more generic and offers better safety guarantees.**
+The application is split into independent RTOS tasks that communicate through channels:
 
-Nevertheless, the FreeRTOS API remains available and can be used in parallel with the Rust standard API.
+- `gyro_task` on `Core0`: reads the MPU6050 over I2C, calibrates the startup reference, and publishes the estimated angle.
+- `encoder_task` on `Core0`: reads the rotary encoder, updates the threshold, and sends button commands.
+- `controller_task` on `Core1`: applies the threshold logic, proportional control, smoothing, and telemetry reporting.
+- `motor_task` on `Core1`: converts servo angle commands into PWM duty cycles.
 
-### Example of task creation in C with FreeRTOS
+This separation keeps the design modular and makes the control flow easy to explain during the demo.
 
-```c
-#include <stdio.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+## Control Behavior
 
-void task(void *pv_parameters) {
-    while (1) {
-        printf("Hello from the task!\n");
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-    }
-}
+- Default threshold: `10 deg`
+- Threshold range: `1 deg` to `45 deg`
+- Control loop period: `10 ms`
+- Gyroscope sampling period: `5 ms`
+- Servo neutral position: `90 deg`
 
-void app_main(void) {
-    xTaskCreatePinnedToCore(task, "task", 4096, NULL, 5, NULL, 1);
-    while (1) {
-        printf("Hello from the main loop!\n");
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-    }
-}
+Behavior:
+
+- If `|angle| < threshold`, the servo returns to neutral.
+- If `|angle| >= threshold`, the servo moves proportionally in the opposite direction.
+- A short button press toggles freeze mode, keeping the current servo position.
+- A long button press sends the servo back to neutral and keeps it there until the next short press resumes tracking.
+
+## Wiring Used in Code
+
+Update these pins if your hardware wiring is different:
+
+- MPU6050 SDA: `GPIO5`
+- MPU6050 SCL: `GPIO6`
+- Rotary encoder A: `GPIO4`
+- Rotary encoder B: `GPIO2`
+- Rotary encoder switch: `GPIO3`
+- Servo signal: `GPIO7`
+
+Important: power the MPU6050 with `3.3V` only.
+
+## Serial Monitor Output
+
+The controller periodically prints telemetry to the serial monitor:
+
+- measured angle,
+- active threshold,
+- servo command,
+- controller state (`active` or `frozen`).
+
+This makes debugging and live demonstration easier.
+
+## Build and Flash
+
+Make sure the ESP-IDF Rust toolchain is installed, then run:
+
+```bash
+cargo build
 ```
 
-### Example of task creation in RUST with FreeRTOS
+To flash and monitor on the board:
 
-```rust
-use esp_idf_svc::{hal::delay::FreeRtos, sys::xTaskCreatePinnedToCore};
-
-extern "C" fn task(_pv_parameters: *mut core::ffi::c_void) {
-    loop {
-        log::info!("Hello from the task!");
-        FreeRtos::delay_ms(1000);
-    }
-}
-
-fn main() {
-    esp_idf_svc::sys::link_patches();
-    esp_idf_svc::log::EspLogger::initialize_default();
-
-    unsafe {
-        xTaskCreatePinnedToCore(Some(task),"task".as_ptr() as *const i8 as *mut i8,4096,core::ptr::null_mut(),5,core::ptr::null_mut(),1,);
-    }
-
-    loop {
-        log::info!("Hello from the main loop!");
-        FreeRtos::delay_ms(1000);
-    }
-}
+```bash
+cargo run
 ```
 
-### Example of task creation in Rust with the standard library
+## Demo Notes
 
-```rust
-use std::thread;
-use std::time::Duration;
-use esp_idf_hal::task::thread::ThreadSpawnConfiguration;
+For the defense/demo, a simple presentation flow is:
 
-fn main() {
-    esp_idf_svc::sys::link_patches();
-    esp_idf_svc::log::EspLogger::initialize_default();
-    
-    let mut thread_config = ThreadSpawnConfiguration::default();
-    thread_config.name = Some("Interrupt_manger\0".as_bytes());
-    thread_config.pin_to_core = Some(esp_idf_hal::cpu::Core::Core1);
-    thread_config.set().unwrap();
+1. Power the board while the system is in its reference orientation.
+2. Show the threshold changing with the encoder.
+3. Tilt the sensor below the threshold and show that the servo stays neutral.
+4. Tilt beyond the threshold and show proportional correction.
+5. Short press the encoder button to freeze the servo.
+6. Long press the encoder button to return the servo to neutral.
 
-    thread::spawn(|| {
-        loop {
-            log::info!("Hello from the task!");
-            thread::sleep(Duration::from_secs(1));
-        }
-    });
+## Project Files
 
-    loop {
-        log::info!("Hello from the main loop!");
-        thread::sleep(Duration::from_secs(1));
-    }
-}
-```
-
-## Usefull links
-
-+ [https://docs.esp-rs.org/esp-idf-hal/esp_idf_hal/task/thread/struct.ThreadSpawnConfiguration.html](https://docs.esp-rs.org/esp-idf-hal/esp_idf_hal/task/thread/struct.ThreadSpawnConfiguration.html)
-+ [https://doc.rust-lang.org/std/thread/](https://doc.rust-lang.org/std/thread/)
-+ [https://doc.rust-lang.org/std/sync/mpsc/index.html](https://doc.rust-lang.org/std/sync/mpsc/index.html)
-+ [https://github.com/esp-rs/esp-idf-hal/blob/master/examples/button_interrupt.rs](https://github.com/esp-rs/esp-idf-hal/blob/master/examples/button_interrupt.rs)
-
-
-## Part 1 : Sharing data between tasks
-
-There exists multiple ways to share data between RTOS tasks, In this lab, we will use the Rust standard library channel to communicate between tasks. [https://doc.rust-lang.org/std/sync/mpsc/index.html](https://doc.rust-lang.org/std/sync/mpsc/index.html)
-
-In this exercise, we will illustrate the usage of such channel to share data between to simple tasks.
-
-```
-┌−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−┐
-╎                  CPU0             ╎
-╎                                   ╎
-╎ ┌───────────┐  channel   ┌──────┐ ╎
-╎ │ generator │ ─────────► │ sink │ ╎
-╎ └───────────┘            └──────┘ ╎
-╎                                   ╎
-└−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−−┘
-```
-
-+ Complete the code of the `generator` and `sink` functions.
-  + The `generator` function should send a message every second to the `sink` function.
-  + The `sink` function should receive the message and print it.
-+ In the main create a channel used to communicate between the two tasks.
-+ Change the thread spawn configuration to pin the task to `Core0` [https://docs.esp-rs.org/esp-idf-hal/esp_idf_hal/task/thread/struct.ThreadSpawnConfiguration.html](https://docs.esp-rs.org/esp-idf-hal/esp_idf_hal/task/thread/struct.ThreadSpawnConfiguration.html)
-+ Spawn the two tasks
-
-## Part 2 : Multicore setup
-
-Having two separate cores on the same SoC allows running two tasks at the same time. 
-To illustrate this ability, we will schedule a new task on CPU1 of our ESP32s3 SoC.
-
-```
-┌−−−−−−−−−−−−−−−┐          ┌−−−−−−−−−−−−−−−┐
-╎     CPU0      ╎          ╎     CPU1      ╎
-╎ ┌───────────┐ ╎channel 1 ╎ ┌───────────┐ ╎
-╎ │ generator │─────────────►│           │ ╎
-╎ └───────────┘ ╎          ╎ │   relay   │ ╎
-╎ ┌───────────┐ ╎channel 2 ╎ │           │ ╎
-╎ │    sink   │◄─────────────│           │ ╎
-╎ └───────────┘ ╎          ╎ └───────────┘ ╎
-└−−−−−−−−−−−−−−−┘          └−−−−−−−−−−−−−−−┘
-```
-
-+ Create a new function `relay` that will receive a message from `generator`, prepend the message and send it to `sink`.
-+ Change the first channel to communicate between `generator` and `relay`.
-+ Create a new channel to communicate between `relay` and `sink`.
-+ Change the thread spawn configuration to pin the task to `Core1`
-+ Spawn the new relay task on `Core1`
-
-## Part 3 : GPIO
-
-In the previous parts of this sessions, we scheduled a periodic task and two aperiodic tasks triggered by presence of data in queues.
-
-We will now show that tasks can also be triggered by external signals, such as interrupts generated by GPIO.
-
-```
-┌−−−−−−−−−−−−−−−┐          ┌−−−−−−−−−−−−−−−┐
-╎     CPU0      ╎ New Task ╎     CPU1      ╎
-╎ ┌───────────┐ ╎◄┄┄┄┄┄┄┄┄┄┄ ┌───────────┐ ╎ISR ┌────────┐
-╎ │ generatorx│───────┐    ╎ │  spawner  │◄─────│ Button │
-╎ └───────────┘ ╎     │    ╎ └───────────┘ ╎    └────────┘
-╎ ┌───────────┐ ╎     │    ╎               ╎
-╎ │ generator1│───────┤    ╎               ╎
-╎ └───────────┘ ╎     │    ╎               ╎
-╎ ┌───────────┐ ╎channel 1 ╎ ┌───────────┐ ╎
-╎ │ generator0│───────┴─────►│           │ ╎
-╎ └───────────┘ ╎          ╎ │   relay   │ ╎
-╎ ┌───────────┐ ╎channel 2 ╎ │           │ ╎
-╎ │    sink   │◄─────────────│           │ ╎
-╎ └───────────┘ ╎          ╎ └───────────┘ ╎
-└−−−−−−−−−−−−−−−┘          └−−−−−−−−−−−−−−−┘
-```
-
-+ Create a new function `spawner` that will spawn a new generator task every time the button is pressed.
-  +  Create a Notification to notify the `spawner` task when the button is pressed.
-  +  Register an interrupt handler on the button press event.
-  +  Why do we need to use a notification instead of directly spawning the task in the interrupt handler?
-+ Spawn the `spawner` task on `Core1`
-+ We want to limit the number of generator tasks to 5. For this purpose, we will use static variable to count the number of generator tasks.
-  + who can you guarantee no concurrent access to this variable?
+- `src/main.rs`: task creation, pin configuration, channel setup
+- `src/gyro.rs`: MPU6050 acquisition and angle estimation
+- `src/encoder.rs`: rotary encoder and button handling
+- `src/controller.rs`: threshold logic and motor command generation
+- `src/motor.rs`: PWM-based servo control
+- `src/control.rs`: shared constants and control commands

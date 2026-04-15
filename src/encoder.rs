@@ -37,30 +37,38 @@ pub fn encoder_task(
     log::info!("Encoder Started: Interrupt (Button) + Polling (Rotation)");
 
     loop {
-    
+    // 1. Check if the ISR signaled a state change
     if BUTTON_INTERRUPT_TRIGGERED.swap(false, Ordering::Relaxed) {
-        // If we are here, a HARDWARE INTERRUPT actually happened!
         let current_sw = sw.get_level();
         
-        if current_sw == Level::Low && press_start.is_none() {
-            press_start = Some(Instant::now());
-        } else if current_sw == Level::High && press_start.is_some() {
-            let duration = press_start.unwrap().elapsed();
-            press_start = None;
-
-            if duration > Duration::from_millis(1000) {
-                log::info!("ISR EVENT: Long Press - Resetting");
-                counter = 0.0;
-                is_frozen = false;
-                let _ = tx_val.send(counter);
-                let _ = tx_state.send(is_frozen);
-            } else if duration > Duration::from_millis(50) {
-                log::info!("ISR EVENT: Short Press - Toggling Freeze");
-                is_frozen = !is_frozen;
-                let _ = tx_state.send(is_frozen);
+        if current_sw == Level::Low {
+            // Button just pressed.
+            if press_start.is_none() {  //if its the first time.
+                press_start = Some(Instant::now());  // start the timer.
+                log::info!("Button Pressed...");
             }
-            // let _ = sw.enable_interrupt();  // if re-enable interrupt is requried.
+        } else {
+            // Button Released or not pressed.
+            if let Some(start_time) = press_start {
+                let duration = start_time.elapsed();
+                press_start = None;
+
+                if duration > Duration::from_millis(1000) {
+                    log::info!("ISR EVENT: Long Press ({:?}) - Resetting", duration);
+                    counter = 0.0;
+                    is_frozen = false;
+                    let _ = tx_val.send(counter);
+                    let _ = tx_state.send(is_frozen);
+                } else if duration > Duration::from_millis(50) {
+                    log::info!("ISR EVENT: Short Press ({:?}) - Toggling", duration);
+                    is_frozen = !is_frozen;
+                    let _ = tx_state.send(is_frozen);
+                }
+            }
         }
+        if let Err(e) = sw.enable_interrupt() {
+        log::error!("Failed to re-enable interrupt: {:?}", e);
+    }
     }
 
     //  THE ROTATION POLLING
