@@ -38,11 +38,14 @@ pub fn gyro_task(
                 angle = 0.90 * (angle + gyro_rate * dt)
                       + 0.10 * accel_angle;
 
-                // send (controller will drain queue)
-                let _ = tx.send(angle);
+                // send to controller 
+                if let Err(e) = tx.send(angle) {
+                log::error!("Gyro send failed: {:?}", e);
+                }
+                // log::info!("angle: {}",angle); // it can slow down, just for debugging.
             }
         }
 
-        thread::sleep(Duration::from_millis(5)); // ~200 Hz max
+        thread::sleep(Duration::from_millis(10)); 
     }
 }

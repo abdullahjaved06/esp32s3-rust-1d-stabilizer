@@ -1,10 +1,27 @@
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::{Instant, Duration};
+use std::time::{Duration, Instant};
+
 use esp_idf_hal::gpio::*;
 
 static BUTTON_INTERRUPT_TRIGGERED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn decode_quadrature(prev: (Level, Level), curr: (Level, Level)) -> i8 {
+    match (prev, curr) {
+        ((Level::Low,  Level::Low),  (Level::Low,  Level::High)) => 1,
+        ((Level::Low,  Level::High), (Level::High, Level::High)) => 1,
+        ((Level::High, Level::High), (Level::High, Level::Low)) => 1,
+        ((Level::High, Level::Low),  (Level::Low,  Level::Low)) => 1,
+
+        ((Level::Low,  Level::Low),  (Level::High, Level::Low)) => -1,
+        ((Level::High, Level::Low),  (Level::High, Level::High)) => -1,
+        ((Level::High, Level::High), (Level::Low,  Level::High)) => -1,
+        ((Level::Low,  Level::High), (Level::Low,  Level::Low)) => -1,
+
+        _ => 0,
+    }
+}
 
 pub fn encoder_task(
     tx_val: mpsc::Sender<f32>,
@@ -17,74 +34,105 @@ pub fn encoder_task(
     let b = PinDriver::input(pin_b, Pull::Up).unwrap();
     let mut sw = PinDriver::input(pin_sw, Pull::Up).unwrap();
 
-    // 1. Settign up the Interrupt Type:
-    sw.set_interrupt_type(InterruptType::AnyEdge).unwrap();
-
-    //2. SUBSCRIBE: Register the ISR:
-    unsafe {
-        sw.subscribe(|| {
-            BUTTON_INTERRUPT_TRIGGERED.store(true, Ordering::Relaxed);
-        }).unwrap();
+    // Interrupt setup
+    if let Err(e) = sw.set_interrupt_type(InterruptType::AnyEdge) {
+        log::error!("Interrupt config failed: {:?}", e);
     }
-    //3. Enable the interrupt hardware
-    sw.enable_interrupt().unwrap();
+
+    unsafe {
+        if let Err(e) = sw.subscribe(|| {
+            BUTTON_INTERRUPT_TRIGGERED.store(true, Ordering::SeqCst);
+        }) {
+            log::error!("ISR subscribe failed: {:?}", e);
+        }
+    }
+
+    if let Err(e) = sw.enable_interrupt() {
+        log::error!("Interrupt enable failed: {:?}", e);
+    }
 
     let mut counter: f32 = 0.0;
-    let mut last_a_state = a.get_level();
-    let mut press_start: Option<Instant> = None;
     let mut is_frozen = false;
 
-    log::info!("Encoder Started: Interrupt (Button) + Polling (Rotation)");
+    let mut press_start: Option<Instant> = None;
+
+    let mut last_state = (a.get_level(), b.get_level());
+    let mut last_change = Instant::now();
+
+    let debounce = Duration::from_micros(2000); // 2ms debounce
+
+    log::info!("Encoder started (Rotation + ISR button)");
 
     loop {
-    // 1. Check if the ISR signaled a state change
-    if BUTTON_INTERRUPT_TRIGGERED.swap(false, Ordering::Relaxed) {
-        let current_sw = sw.get_level();
-        
-        if current_sw == Level::Low {
-            // Button just pressed.
-            if press_start.is_none() {  //if its the first time.
-                press_start = Some(Instant::now());  // start the timer.
-                log::info!("Button Pressed...");
-            }
-        } else {
-            // Button Released or not pressed.
-            if let Some(start_time) = press_start {
-                let duration = start_time.elapsed();
-                press_start = None;
+        // ---------------- BUTTON ISR ----------------
+        if BUTTON_INTERRUPT_TRIGGERED.swap(false, Ordering::SeqCst) {
+            let current_sw = sw.get_level();
 
-                if duration > Duration::from_millis(1000) {
-                    log::info!("ISR EVENT: Long Press ({:?}) - Resetting", duration);
-                    counter = 0.0;
-                    is_frozen = false;
-                    let _ = tx_val.send(counter);
-                    let _ = tx_state.send(is_frozen);
-                } else if duration > Duration::from_millis(50) {
-                    log::info!("ISR EVENT: Short Press ({:?}) - Toggling", duration);
-                    is_frozen = !is_frozen;
-                    let _ = tx_state.send(is_frozen);
+            if current_sw == Level::Low {
+                if press_start.is_none() {
+                    press_start = Some(Instant::now());
+                }
+            } else {
+                if let Some(start) = press_start {
+                    let duration = start.elapsed();
+                    press_start = None;
+
+                    if duration > Duration::from_millis(1000) {
+                        // LONG PRESS → reset
+                        counter = 0.0;
+                        is_frozen = false;
+
+                         if let Err(e) = tx_val.send(counter) {
+                            log::error!("Encoder send failed: {:?}", e);
+                        }
+                        if let Err(e) = tx_state.send(is_frozen) {
+                            log::error!("Freeze command send failed: {:?}", e);
+
+                        }
+
+                        log::info!("Long press → reset");
+                    } else if duration > Duration::from_millis(50) {
+                        // SHORT PRESS → toggle freeze
+                        is_frozen = !is_frozen;
+
+                        if let Err(e) = tx_state.send(is_frozen) {
+                            log::error!("Freeze command send failed: {:?}", e);
+
+                        }
+
+                        log::info!("Short press → freeze toggle: {}", is_frozen);
+                    }
                 }
             }
-        }
-        if let Err(e) = sw.enable_interrupt() {
-        log::error!("Failed to re-enable interrupt: {:?}", e);
-    }
-    }
 
-    //  THE ROTATION POLLING
-    let current_a = a.get_level();
-    if current_a != last_a_state {
-        let current_b = b.get_level();
-        if current_a != current_b {
-            counter += 1.0;
-        } else {
-            counter -= 1.0;
+            if let Err(e) = sw.enable_interrupt() {
+                log::error!("Interrupt re-enable failed: {:?}", e);
+            }
         }
-        log::info!("Rotation: {}", counter);
-        let _ = tx_val.send(counter);
-        last_a_state = current_a;
-    }
 
-    std::thread::sleep(Duration::from_millis(10)); // 10ms delay.
-}
+        // ---------------- ROTATION ----------------
+        let current_state = (a.get_level(), b.get_level());
+
+        if current_state != last_state {
+            if last_change.elapsed() >= debounce {
+                let delta = decode_quadrature(last_state, current_state);
+
+                if delta != 0 && !is_frozen {
+                    counter += delta as f32;
+
+                    if let Err(e) = tx_val.send(counter) {
+                        log::error!("Encoder send failed: {:?}", e);
+                    }
+
+                    log::info!("Rotation: {}", counter);
+                }
+
+                last_state = current_state;
+                last_change = Instant::now();
+            }
+        }
+
+        // ---------------- SAFE SLEEP ----------------
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

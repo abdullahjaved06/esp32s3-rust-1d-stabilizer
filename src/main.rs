@@ -15,21 +15,23 @@ use std::sync::mpsc;
 use std::thread;
 
 fn main() -> anyhow::Result<()> {
-    esp_idf_svc::log::EspLogger::initialize_default();
+    esp_idf_svc::log::EspLogger::initialize_default();  /*for logs */
     esp_idf_svc::sys::link_patches();
 
-    let peripherals = Peripherals::take().unwrap();
-    enable_isr_service().unwrap();
+    let peripherals = Peripherals::take()
+        .expect("Failed to take peripherals");
+         enable_isr_service()
+        .expect("Failed to enable isr");
 
-    // -------- CHANNELS --------
+    /* CHANNELS Initializatioin */ 
     let (tx_gyro,   rx_gyro)   = mpsc::channel::<f32>();
     let (tx_enc,    rx_enc)    = mpsc::channel::<f32>();
     let (tx_freeze, rx_freeze) = mpsc::channel::<bool>();
     let (tx_motor,  rx_motor)  = mpsc::channel::<f32>();
 
-    // -------- GYRO → Core 0, high priority --------
-    let sda: AnyIOPin = peripherals.pins.gpio5.into();
-    let scl: AnyIOPin = peripherals.pins.gpio6.into();
+    // Gyro I2C pins
+    let sda: AnyIOPin = peripherals.pins.gpio5.into();  //sda
+    let scl: AnyIOPin = peripherals.pins.gpio6.into();  //scl
     let i2c = peripherals.i2c0;
 
     ThreadSpawnConfiguration {
@@ -38,7 +40,7 @@ fn main() -> anyhow::Result<()> {
         priority: 15,                        // high: sensor must not miss samples
         pin_to_core: Some(Core::Core0),
         ..Default::default()
-    }.set().unwrap();
+    }.set().expect("Failed to spawn gyro task");
 
     thread::spawn(move || {
         gyro::gyro_task(tx_gyro, sda, scl, i2c);
@@ -51,7 +53,7 @@ fn main() -> anyhow::Result<()> {
         priority: 10,
         pin_to_core: Some(Core::Core0),
         ..Default::default()
-    }.set().unwrap();
+    }.set().expect("Failed to spawn encoder task");
 
     thread::spawn(move || {
         encoder::encoder_task(
@@ -70,7 +72,7 @@ fn main() -> anyhow::Result<()> {
         priority: 15,                        // high: PWM timing sensitive
         pin_to_core: Some(Core::Core1),
         ..Default::default()
-    }.set().unwrap();
+    }.set().expect("Failed to spawn motor task");
 
     thread::spawn(move || {
         motor::motor_task(
@@ -84,18 +86,19 @@ fn main() -> anyhow::Result<()> {
     // -------- CONTROLLER → Core 1, highest priority --------
     ThreadSpawnConfiguration {
         name: Some(c"controller"),
-        stack_size: 8192,                    // larger: does float math + logic
+        stack_size: 8192,          // higher: more work, more math           
         priority: 20,                        // highest: real-time decisions
         pin_to_core: Some(Core::Core1),
         ..Default::default()
-    }.set().unwrap();
+    }.set().expect("Failed to spawn controller task");
 
     thread::spawn(move || {
         controller::controller_task(rx_gyro, rx_enc, rx_freeze, tx_motor);
     });
 
-    // Main loop — just keeps main thread alive
+    // Main loop — keeps main thread alive
     loop {
+        // log::info!("Main running...");
         thread::sleep(std::time::Duration::from_secs(100));
     }
 }

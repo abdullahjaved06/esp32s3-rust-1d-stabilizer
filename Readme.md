@@ -1,96 +1,238 @@
-# One-Dimensional Stabilizer on ESP32-S3
+# ESP32 1D Stabilizer (Gyroscope-Based Servo Control)
 
-This project implements a one-dimensional stabilizer using Rust on ESP-IDF for the ESP32-S3. The system reads the tilt angle from an MPU6050, compares it against a configurable threshold, and commands a servo motor to compensate in the opposite direction.
+## Overview
 
-The implementation follows the project requirements from `project.pdf`:
+This project implements a real-time embedded stabilization system using the ESP32-S3.
 
-- gyroscope integration with angle estimation relative to a startup reference,
-- servo control with proportional correction,
-- runtime threshold adjustment using a rotary encoder,
-- conditional actuation only when the threshold is exceeded,
-- short press to freeze/unfreeze motor updates,
-- long press to return the servo to the neutral position.
+A **MPU6050 gyroscope + accelerometer** is used to estimate tilt angle, and a servo motor actively compensates for this motion by rotating in the opposite direction.
+
+The system behaves like a simple 1D stabilizer:
+when the device tilts, the servo reacts proportionally to counteract the movement.
+
+A rotary encoder is used as a live tuning interface to adjust system sensitivity (threshold), and its push button is used for runtime control of system state.
+
+---
+
+## Key Features
+
+- Real-time tilt estimation using MPU6050 (I2C)
+- Complementary filter (sensor fusion: gyro + accelerometer)
+- Proportional servo control with deadband threshold
+- Runtime-adjustable sensitivity via rotary encoder
+- Freeze/unfreeze control (state hold)
+- System reset to neutral (90°)
+- Multi-threaded design using Rust + ESP-IDF 
+
+---
+
+## Hardware Components
+
+- ESP32-S3
+- MPU6050 (I2C sensor)
+- Servo motor 
+- Rotary encoder with push button
+- External 5V power supply for servo (optional)
+
+
+
+---
+
+## Wiring
+
+### MPU6050 (I2C)
+- SDA → GPIO 5  
+- SCL → GPIO 6  
+- VCC → 3.3V  
+- GND → GND  
+
+### Servo Motor (PWM via LEDC)
+- Signal → GPIO 7  
+- VCC → 5V external supply  
+- GND → Common ground  
+
+### Rotary Encoder
+- A → GPIO 4  
+- B → GPIO 2  
+- Button → GPIO 3  
+
+---
 
 ## System Architecture
 
-The application is split into independent RTOS tasks that communicate through channels:
+The system follows a modular real-time pipeline:
 
-- `gyro_task` on `Core0`: reads the MPU6050 over I2C, calibrates the startup reference, and publishes the estimated angle.
-- `encoder_task` on `Core0`: reads the rotary encoder, updates the threshold, and sends button commands.
-- `controller_task` on `Core1`: applies the threshold logic, proportional control, smoothing, and telemetry reporting.
-- `motor_task` on `Core1`: converts servo angle commands into PWM duty cycles.
+Gyroscope → Controller → Motor  
+Encoder → Controller  
 
-This separation keeps the design modular and makes the control flow easy to explain during the demo.
+Each component runs in a **separate RTOS task**, and communication is handled using Rust `mpsc` channels to avoid shared memory issues.
 
-## Control Behavior
+---
 
-- Default threshold: `10 deg`
-- Threshold range: `1 deg` to `45 deg`
-- Control loop period: `10 ms`
-- Gyroscope sampling period: `5 ms`
-- Servo neutral position: `90 deg`
+## Gyroscope Processing
 
-Behavior:
+The MPU6050 provides:
+- Angular velocity (gyroscope)
+- Acceleration (accelerometer)
 
-- If `|angle| < threshold`, the servo returns to neutral.
-- If `|angle| >= threshold`, the servo moves proportionally in the opposite direction.
-- A short button press toggles freeze mode, keeping the current servo position.
-- A long button press sends the servo back to neutral and keeps it there until the next short press resumes tracking.
+However:
+- Gyroscope alone drifts over time
+- Accelerometer is noisy under motion
 
-## Wiring Used in Code
+### Sensor Fusion (Complementary Filter)
 
-Update these pins if your hardware wiring is different:
+To solve this tradeoff, a complementary filter is used:
 
-- MPU6050 SDA: `GPIO5`
-- MPU6050 SCL: `GPIO6`
-- Rotary encoder A: `GPIO4`
-- Rotary encoder B: `GPIO2`
-- Rotary encoder switch: `GPIO3`
-- Servo signal: `GPIO7`
+θ = α(θ + ω·dt) + (1 - α)θ_acc  
 
-Important: power the MPU6050 with `3.3V` only.
+In implementation:
 
-## Serial Monitor Output
+θ = 0.90(θ + gyro·dt) + 0.10(acc_angle)  
 
-The controller periodically prints telemetry to the serial monitor:
+### Interpretation:
+- Gyro → fast response (short-term motion)
+- Accelerometer → long-term stability (drift correction)
 
-- measured angle,
-- active threshold,
-- servo command,
-- controller state (`active` or `frozen`).
+This provides stable and smooth angle estimation.
 
-This makes debugging and live demonstration easier.
+---
 
-## Build and Flash
+## Motor Control (Servo)
 
-Make sure the ESP-IDF Rust toolchain is installed, then run:
+The servo is controlled using PWM at 50Hz (20ms period).
+
+Servo position is mapped from angle:
+
+- 0°   → left limit  
+- 90°  → neutral  
+- 180° → right limit  
+
+### Mapping concept:
+
+servo_angle = 90 + normalized_angle × 90  
+
+Where normalized angle is derived from measured tilt.
+
+---
+
+## Control Strategy
+
+A simple proportional + threshold-based controller is used.
+
+### Why threshold is used?
+
+Small movements around zero are ignored to:
+- reduce jitter
+- avoid motor oscillation
+- filter sensor noise
+
+### Control logic:
+
+- If |angle| < threshold → no movement (deadzone)
+- If |angle| ≥ threshold → proportional correction
+
+---
+
+## Rotary Encoder Design
+
+The encoder serves two roles:
+
+### 1. Rotation (Polling)
+
+- Implemented using GPIO polling
+- No interrupts used for rotation
+
+**Reason:**
+- Encoder produces frequent transitions
+- Interrupt-based handling would overload CPU
+- Polling at fixed interval is more stable for real-time loop
+
+---
+
+### 2. Button (Interrupt)
+
+- Interrupt used for push button only
+- Detects:
+  - Short press → toggle freeze
+  - Long press (>1s) → reset system
+
+**Why interrupts are used here?**
+- Button events are asynchronous
+- Must not be missed
+- Timing matters for long press detection
+
+---
+
+## Unsafe Usage (Important Design Decision)
+
+Some ESP-IDF GPIO interrupt APIs require `unsafe` Rust blocks. but it is used carefully.
+
+### Why unsafe was required:
+
+- ISR (interrupt service routines) run outside Rust safety guarantees
+- ESP-IDF requires raw callback registration
+- Rust cannot guarantee lifetime safety in ISR context
+
+### Design evolution:
+
+Initial implementation used encoder A/B interrupts, but this caused:
+- unstable readings
+- missed transitions
+- race conditions
+
+### Final design choice:
+- Rotation → polling (stable + deterministic)
+- Button → interrupt (event-driven + reliable)
+
+This hybrid design improved system stability significantly.
+
+---
+
+## Threading Model
+
+| Task            | Core | Priority | Function |
+|-----------------|------|----------|----------|
+| gyro_task       | 0    | High     | sensor reading |
+| encoder_task    | 0    | Medium   | user input |
+| controller_task | 1    | Highest  | control logic |
+| motor_task      | 1    | High     | PWM output |
+
+---
+
+## Real-Time Considerations
+
+- Non-blocking communication (`try_recv`)
+- Fixed loop timing (10ms control cycle)
+- ISR kept minimal (no heavy computation)
+- Watchdog sensitivity considered
+
+---
+
+## Stability Improvements
+
+- Deadband filtering (threshold logic)
+- Complementary filter for drift reduction
+- Encoder debouncing
+- Output smoothing (low-pass filter)
+
+filtered_output = 0.85·previous + 0.15·new  
+
+---
+
+## Known Limitations
+
+- Encoder may still show minor jitter under fast rotation
+- Gyro drift depends on calibration quality
+- No PID controller implemented (only proportional control)
+
+---
+
+## Build & Run
 
 ```bash
 cargo build
-```
-
-To flash and monitor on the board:
-
-```bash
 cargo run
-```
 
-## Demo Notes
-
-For the defense/demo, a simple presentation flow is:
-
-1. Power the board while the system is in its reference orientation.
-2. Show the threshold changing with the encoder.
-3. Tilt the sensor below the threshold and show that the servo stays neutral.
-4. Tilt beyond the threshold and show proportional correction.
-5. Short press the encoder button to freeze the servo.
-6. Long press the encoder button to return the servo to neutral.
-
-## Project Files
-
-- `src/main.rs`: task creation, pin configuration, channel setup
-- `src/gyro.rs`: MPU6050 acquisition and angle estimation
-- `src/encoder.rs`: rotary encoder and button handling
-- `src/controller.rs`: threshold logic and motor command generation
-- `src/motor.rs`: PWM-based servo control
-- `src/control.rs`: shared constants and control commands
+- the proejct size will be big, so you have to remove these files and do a cargo clean, in order to share with someone.
+rm -rf .embuild/
+rm -rf target/
+cargo clean

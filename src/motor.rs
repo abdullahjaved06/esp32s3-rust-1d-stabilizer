@@ -1,4 +1,6 @@
 use std::sync::mpsc;
+use std::time::Duration;
+
 use esp_idf_hal::ledc::*;
 use esp_idf_hal::gpio::AnyIOPin;
 use esp_idf_hal::units::FromValueType;
@@ -18,12 +20,20 @@ pub fn motor_task(
 
     let max_duty = driver.get_max_duty() as f32;
 
+    //  range for servo
+    let min = 0.04;   // ~0.8 ms
+    let max = 0.11;   // ~2.2 ms
+
     loop {
         if let Ok(cmd) = rx.recv() {
-            let duty_percent = (cmd / 180.0 * 0.05) + 0.05;
+            let cmd = cmd.clamp(0.0, 180.0);
+
+            let duty_percent = min + (cmd / 180.0) * (max - min);
             let duty = (duty_percent * max_duty) as u32;
 
-            let _ = driver.set_duty(duty);
+            if let Err(e) = driver.set_duty(duty) {
+            log::error!("PWM set_duty failed: {:?}", e);
+        }
         }
     }
 }
